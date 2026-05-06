@@ -1,0 +1,1211 @@
+
+## 一、工程文件结构（标准Linux视觉工程）
+```
+infantry_vision/
+├── include/
+│   ├── angle_solver.hpp    
+│   ├── armor_detector.hpp
+│   ├── fire_control.hpp
+│   ├── sk.hpp  
+│   ├── mvs_camera.hpp     
+│   └── utils.hpp           
+├── src/
+│   ├── angle_solver.cpp
+│   ├── armor_detector.cpp
+│   ├── fire_control.cpp
+│   ├── sk.cpp  
+│   ├── mvs_camera.cpp
+│   ├── utils.cpp
+│   └── main.cpp            # 主程序
+└── CMakeLists.txt          # 编译配置
+```
+
+
+
+angle_solver.hpp
+
+#pragma once
+#include <opencv2/opencv.hpp>
+using namespace cv;
+using namespace std;
+
+class AngleSolver {
+private:
+    Mat camera_matrix;
+    Mat dist_coeffs;
+    Mat map1, map2;
+    bool map_inited;
+    double fx, fy, cx, cy;
+
+public:
+    AngleSolver();
+    void undistort(Mat& src, Mat& dst);
+    void calculateAngle(Point2f p, float& yaw, float& pitch);
+};
+
+
+
+
+
+armor_detector.hpp
+
+#pragma once
+#include <opencv2/opencv.hpp>
+#include <vector>
+#include <string>
+
+// ==============================
+// 矩形灯条结构体
+// ==============================
+struct LightBar {
+    cv::RotatedRect rrect;
+    cv::Point2f center;
+    float length;
+    float width;
+    float angle;
+    bool valid;
+};
+
+// ==============================
+// 装甲板结构体
+// ==============================
+struct Armor {
+    std::vector<LightBar> bars;
+    cv::Point2f center;
+    cv::Point2f kf_center;
+    cv::Rect rect;
+    bool valid;
+};
+
+// ==============================
+// 扩展卡尔曼滤波器 (EKF)
+// ==============================
+class KalmanTracker {
+private:
+    cv::KalmanFilter kf;
+    bool is_init;
+    double fx, fy, cx, cy;
+    double dt;
+
+    void init(cv::Point2f measure);
+
+public:
+    KalmanTracker(double _fx, double _fy, double _cx, double _cy);
+    cv::Point2f update(cv::Point2f measure);
+    void reset();
+    cv::Point3f get3DPosition();
+};
+
+// ==============================
+// BBJC 检测器
+// ==============================
+class BBJC {
+private:
+    // 配置参数
+    bool use_otsu;
+    int binary_thresh;
+    int kernel_w, kernel_h;
+    int open_iter, close_iter;
+
+    // 卡尔曼滤波器
+    KalmanTracker tracker;
+
+    // 内部函数声明（必须与实现完全一致）
+    cv::Mat colorThreshold(const cv::Mat& frame);
+    std::vector<LightBar> findLightBars(cv::Mat& bin);
+    Armor matchBarsToArmor(std::vector<LightBar>& bars);
+    std::vector<Armor> findArmors(cv::Mat& mask);
+
+public:
+    BBJC(const std::string& config_path, double fx, double fy, double cx, double cy);
+    ~BBJC();
+    
+    std::vector<Armor> detect(const cv::Mat& frame);
+    void drawResults(cv::Mat& frame, const std::vector<Armor>& armors);
+};
+
+
+fire_control.hpp
+
+#pragma once
+#include <chrono>
+
+class FireController
+{
+public:
+    FireController();
+
+    // 手动控制
+    void start();   // 开始发射
+    void stop();    // 停止发射
+
+    // 更新（每帧调用）
+    void update(bool has_target);
+
+    // 是否发射
+    bool shouldShoot() const;
+
+private:
+    bool manual_on_;      // 手动开关
+    bool shooting_;       // 当前是否发射
+
+    int lost_count_;      // 丢目标计数
+    int lost_threshold_;  // 自动停止阈值（帧数）
+
+};
+
+
+sk.hpp
+
+#ifndef SK_HPP
+#define SK_HPP
+
+#include <iostream>
+#include <string>
+#include <vector>
+#include <cstdint>
+#include <termios.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+// ⚠️ 关闭结构体填充（非常重要）
+// 防止PC和STM32数据错位
+
+#pragma pack(1)
+
+// 发送数据（PC → STM32）
+
+struct SendData
+{
+    float servo1_pitch;  // 舵机1（俯仰）
+    float servo2_pitch;  // 舵机2（俯仰）
+    float servo3_yaw;    // 舵机3（偏航）
+    uint8_t shoot;       // 电机（发射）
+
+    // ===== 预留扩展（后期可以加）=====
+    // float distance;
+    // uint8_t mode;
+};
+
+// 接收数据（STM32 → PC）
+
+struct RecvData
+{
+    uint8_t mode;          // 当前模式
+    float bullet_speed;    // 子弹速度
+    uint8_t lock;          // 是否锁定
+
+    float current_pitch;   // 当前俯仰角（舵机反馈）
+    float current_yaw;     // 当前偏航角（可选）
+
+    // ===== 预留扩展 =====
+    // float gyro_yaw;
+};
+
+#pragma pack()
+
+// 串口类
+
+class SerialPort
+{
+public:
+    SerialPort();
+    ~SerialPort();
+
+    // 打开串口
+    bool openPort(const std::string &port_name, int baudrate);
+
+    // 关闭串口
+    void closePort();
+
+    // 发送数据
+    bool sendData(const SendData &data);
+
+    // 接收数据
+    bool receiveData(RecvData &data);
+
+private:
+    int fd; // 串口文件描述符
+
+    // 配置串口参数
+    bool setOpt(int baudrate);
+
+    // 校验函数（当前用 XOR，可改 CRC）
+    uint8_t calcChecksum(const std::vector<uint8_t> &data);
+};
+
+#endif
+
+
+
+mvs_camera.hpp
+
+#pragma once
+#include <opencv2/opencv.hpp>
+#include "MvCameraControl.h" // 包含 MVS SDK 头文件
+
+class MvsCamera {
+private:
+    void* m_handle;          // 相机句柄，MVS 所有操作都基于这个句柄
+    bool m_is_opened;        // 相机是否打开的标志
+    bool m_is_grabbing;      // 是否正在取流的标志
+    unsigned char* m_pBuf;   // 用于存储从相机驱动层取出的原始图像数据缓存
+    int m_nBufSize;          // 缓存大小
+
+public:
+    MvsCamera();
+    ~MvsCamera();
+
+    // 打开相机并配置参数 (width, height, exposure, gain)
+    bool open(int width = 1280, int height = 1080, 
+              double exposure = 5000.0, double gain = 12.0);
+
+    // 获取一帧图像并转换为 OpenCV 的 Mat
+    bool getFrame(cv::Mat& frame);
+
+    // 关闭相机
+    void close();
+};
+
+
+
+
+utils.hpp
+
+#pragma once
+void logInfo(const char* format, ...);
+void logError(const char* format, ...);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+angle_solver.cpp
+
+#include "angle_solver.hpp"
+
+AngleSolver::AngleSolver() {
+    // ================= 【更新】使用你提供的新内参 =================
+    // 注意：这里的内参对应分辨率是 1280x1080
+    camera_matrix = (Mat_<double>(3,3) <<
+        1289.454023712417, 0, 547.0408728945783,  // fx, 0, cx
+        0, 1298.230016614881, 532.763597872516,   // 0, fy, cy
+        0, 0, 1
+    );
+    
+    // 畸变系数: k1, k2, p1, p2, k3
+    dist_coeffs = (Mat_<double>(1,5) <<
+        -0.3381267483654463,
+        3.866072304307977,
+        0.007888557594223862,
+        -0.0212605586289422,
+        -9.917610972594407
+    );
+    
+    fx = camera_matrix.at<double>(0,0);
+    fy = camera_matrix.at<double>(1,1);
+    cx = camera_matrix.at<double>(0,2);
+    cy = camera_matrix.at<double>(1,2);
+}
+
+void AngleSolver::undistort(Mat& src, Mat& dst) {
+    if (!map_inited) {
+        Size s = src.size();
+        // 这里的 s 必须是 1280x1080，否则 map 会计算错误
+        Mat newCam = getOptimalNewCameraMatrix(camera_matrix, dist_coeffs, s, 1, s);
+        initUndistortRectifyMap(camera_matrix, dist_coeffs, Mat(), newCam, s, CV_16SC2, map1, map2);
+        map_inited = true;
+    }
+    remap(src, dst, map1, map2, INTER_LINEAR);
+}
+
+void AngleSolver::calculateAngle(Point2f p, float& yaw, float& pitch) {
+    yaw = atan2(p.x - cx, fx) * 180.0 / CV_PI;
+    pitch = atan2(p.y - cy, fy) * 180.0 / CV_PI;
+}
+
+
+
+
+
+
+armor_detector.cpp
+
+#include "armor_detector.hpp"
+#include <iostream>
+#include <opencv2/opencv.hpp>
+
+using namespace cv;
+using namespace std;
+
+// ==============================
+// 【EKF 实现】
+// ==============================
+KalmanTracker::KalmanTracker(double _fx, double _fy, double _cx, double _cy) 
+    : fx(_fx), fy(_fy), cx(_cx), cy(_cy), dt(1.0), is_init(false) {
+    const int state_dim = 6;
+    const int meas_dim = 2;
+    const int control_dim = 0;
+
+    kf.init(state_dim, meas_dim, control_dim, CV_32F);
+
+    kf.transitionMatrix = (Mat_<float>(6, 6) <<
+        1, 0, 0, dt, 0, 0,
+        0, 1, 0, 0, dt, 0,
+        0, 0, 1, 0, 0, dt,
+        0, 0, 0, 1, 0, 0,
+        0, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 1
+    );
+
+    setIdentity(kf.processNoiseCov, Scalar::all(1e-2));
+    kf.processNoiseCov.at<float>(3, 3) = 5e-2;
+    kf.processNoiseCov.at<float>(4, 4) = 5e-2;
+    kf.processNoiseCov.at<float>(5, 5) = 5e-2;
+
+    setIdentity(kf.measurementNoiseCov, Scalar::all(1.0));
+    setIdentity(kf.errorCovPost, Scalar::all(1.0));
+}
+
+void KalmanTracker::init(Point2f measure) {
+    double init_Z = 1000.0;
+    double init_X = (measure.x - cx) * init_Z / fx;
+    double init_Y = (measure.y - cy) * init_Z / fy;
+
+    kf.statePost = (Mat_<float>(6, 1) << 
+        init_X, init_Y, init_Z, 0.0, 0.0, 0.0
+    );
+    is_init = true;
+}
+
+void KalmanTracker::reset() {
+    is_init = false;
+}
+
+Point2f KalmanTracker::update(Point2f measure) {
+    if (!is_init) {
+        init(measure);
+        return measure;
+    }
+
+    Mat pred_state = kf.predict();
+    float Xp = pred_state.at<float>(0);
+    float Yp = pred_state.at<float>(1);
+    float Zp = pred_state.at<float>(2);
+    if (Zp < 100.0) Zp = 100.0;
+
+    float u_pred = fx * Xp / Zp + cx;
+    float v_pred = fy * Yp / Zp + cy;
+    Mat h_pred = (Mat_<float>(2, 1) << u_pred, v_pred);
+
+    Mat H = Mat::zeros(2, 6, CV_32F);
+    H.at<float>(0, 0) = fx / Zp;
+    H.at<float>(0, 2) = -fx * Xp / (Zp * Zp);
+    H.at<float>(1, 1) = fy / Zp;
+    H.at<float>(1, 2) = -fy * Yp / (Zp * Zp);
+    kf.measurementMatrix = H;
+
+    Mat z_meas = (Mat_<float>(2, 1) << measure.x, measure.y);
+    Mat residual = z_meas - h_pred;
+    kf.correct(residual);
+
+    float X_up = kf.statePost.at<float>(0);
+    float Y_up = kf.statePost.at<float>(1);
+    float Z_up = kf.statePost.at<float>(2);
+    if (Z_up < 100.0) Z_up = 100.0;
+
+    float final_u = fx * X_up / Z_up + cx;
+    float final_v = fy * Y_up / Z_up + cy;
+    return Point2f(final_u, final_v);
+}
+
+Point3f KalmanTracker::get3DPosition() {
+    if (!is_init) return Point3f(0, 0, 0);
+    return Point3f(
+        kf.statePost.at<float>(0),
+        kf.statePost.at<float>(1),
+        kf.statePost.at<float>(2)
+    );
+}
+
+// ==============================
+// 【BBJC 构造函数】
+// ==============================
+BBJC::BBJC(const string& config_path, double fx, double fy, double cx, double cy)
+    : tracker(fx, fy, cx, cy) {
+    // 直接用默认参数（跳过 YAML，避免路径问题）
+    use_otsu = true;
+    binary_thresh = 127;
+    kernel_w = 3;
+    kernel_h = 3;
+    open_iter = 2;
+    close_iter = 2;
+
+    // 安全检查
+    if (kernel_w <= 0) kernel_w = 3;
+    if (kernel_h <= 0) kernel_h = 3;
+    if (kernel_w % 2 == 0) kernel_w += 1;
+    if (kernel_h % 2 == 0) kernel_h += 1;
+    if (open_iter <= 0) open_iter = 2;
+    if (close_iter <= 0) close_iter = 2;
+
+    cout << "BBJC initialized successfully." << endl;
+}
+
+BBJC::~BBJC() = default;
+
+// ==============================
+// 【BBJC 颜色阈值分割】
+// ==============================
+Mat BBJC::colorThreshold(const Mat& frame) {
+    Mat gray, dark, mask;
+    cvtColor(frame, gray, COLOR_BGR2GRAY);
+    gray.convertTo(dark, CV_8U, 0.35, -70.0);
+
+    threshold(dark, mask, 0, 255, THRESH_BINARY | THRESH_OTSU);
+
+    Mat kernel_open = getStructuringElement(MORPH_RECT, Size(2, 2));
+    morphologyEx(mask, mask, MORPH_OPEN, kernel_open, Point(-1, -1), open_iter);
+
+    Mat kernel_close = getStructuringElement(MORPH_RECT, Size(3, 3));
+    morphologyEx(mask, mask, MORPH_CLOSE, kernel_close, Point(-1, -1), close_iter);
+
+    Mat kernel_erode = getStructuringElement(MORPH_RECT, Size(3, 1));
+    erode(mask, mask, kernel_erode);
+
+    imshow("Mask", mask);
+    return mask;
+}
+
+// ==============================
+// 【BBJC 寻找矩形灯条】
+// ==============================
+vector<LightBar> BBJC::findLightBars(Mat& bin) {
+    vector<LightBar> res;
+    vector<vector<Point>> contours;
+    
+    findContours(bin, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+    for (auto& cnt : contours) {
+        float cnt_area = contourArea(cnt);
+        if (cnt_area < 80 || cnt_area > 2000) continue;
+        if (cnt.size() < 4) continue;
+
+        RotatedRect rrect = minAreaRect(cnt);
+        float w = rrect.size.width;
+        float h = rrect.size.height;
+        float length = max(w, h);
+        float width = min(w, h);
+        float ratio = length / width;
+
+        if (ratio < 2.0 || ratio > 10.0) continue;
+        if (length < 15 || width < 3) continue;
+
+        float final_angle = rrect.angle;
+        if (w > h) final_angle += 90.0f;
+
+        LightBar bar;
+        bar.rrect = rrect;
+        bar.center = rrect.center;
+        bar.length = length;
+        bar.width = width;
+        bar.angle = final_angle;
+        bar.valid = true;
+        res.push_back(bar);
+    }
+    return res;
+}
+
+// ==============================
+// 【BBJC 匹配灯条成装甲板】
+// ==============================
+Armor BBJC::matchBarsToArmor(vector<LightBar>& bars) {
+    Armor armor;
+    if (bars.size() < 2) return armor;
+
+    float best_score = -1.0f;
+    int a = -1, b = -1;
+
+    for (int i = 0; i < bars.size(); i++) {
+        for (int j = i + 1; j < bars.size(); j++) {
+            auto& b1 = bars[i];
+            auto& b2 = bars[j];
+
+            float y_diff = abs(b1.center.y - b2.center.y);
+            if (y_diff > 50) continue;
+
+            float len_ratio = max(b1.length, b2.length) / min(b1.length, b2.length);
+            if (len_ratio > 2.0) continue;
+
+            float angle_diff = abs(b1.angle - b2.angle);
+            if (angle_diff > 30 && angle_diff < 150) continue;
+
+            float dist = norm(b1.center - b2.center);
+            float avg_len = (b1.length + b2.length) / 2.0f;
+            if (dist < avg_len * 0.5 || dist > avg_len * 4.0) continue;
+
+            float score = 1.0f / (1.0f + y_diff + len_ratio * 10 + angle_diff);
+            if (score > best_score) {
+                best_score = score;
+                a = i;
+                b = j;
+            }
+        }
+    }
+
+    if (a < 0) return armor;
+
+    auto& b1 = bars[a];
+    auto& b2 = bars[b];
+    armor.bars.push_back(b1);
+    armor.bars.push_back(b2);
+    armor.center = (b1.center + b2.center) * 0.5f;
+    armor.kf_center = tracker.update(armor.center);
+    armor.rect = Rect(
+        min(b1.center.x, b2.center.x) - 10,
+        min(b1.center.y, b2.center.y) - 10,
+        abs(b1.center.x - b2.center.x) + 20,
+        abs(b1.center.y - b2.center.y) + 20
+    );
+    armor.valid = true;
+    return armor;
+}
+
+// ==============================
+// 【BBJC 寻找装甲板】
+// ==============================
+vector<Armor> BBJC::findArmors(Mat& mask) {
+    vector<Armor> armors;
+    auto bars = findLightBars(mask);
+    Armor armor = matchBarsToArmor(bars);
+    if (armor.valid) {
+        armors.push_back(armor);
+    }
+    return armors;
+}
+
+// ==============================
+// 【BBJC 主检测函数】
+// ==============================
+vector<Armor> BBJC::detect(const Mat& frame) {
+    Mat mask = colorThreshold(frame);
+    return findArmors(mask);
+}
+
+// ==============================
+// 【BBJC 可视化函数】
+// ==============================
+void BBJC::drawResults(Mat& frame, const vector<Armor>& armors) {
+    for (auto& armor : armors) {
+        // 画矩形灯条（红色）
+        for (auto& bar : armor.bars) {
+            if (bar.valid) {
+                Point2f pts[4];
+                bar.rrect.points(pts);
+                for (int i = 0; i < 4; i++) {
+                    line(frame, pts[i], pts[(i+1)%4], Scalar(0, 0, 255), 2);
+                }
+                circle(frame, bar.center, 3, Scalar(0, 255, 255), -1);
+            }
+        }
+
+        // 画装甲板框（绿色）
+        if (armor.valid) {
+            rectangle(frame, armor.rect, Scalar(0, 255, 0), 2);
+            
+            // 画卡尔曼滤波中心（蓝色瞄准框）
+            Point c = armor.kf_center;
+            int box_size = 20;
+            Rect aim_box(c.x - box_size/2, c.y - box_size/2, box_size, box_size);
+            rectangle(frame, aim_box, Scalar(255, 220, 0), 2);
+            line(frame, Point(c.x - box_size/2 - 5, c.y), Point(c.x + box_size/2 + 5, c.y), Scalar(255, 0, 0), 1);
+            line(frame, Point(c.x, c.y - box_size/2 - 5), Point(c.x, c.y + box_size/2 + 5), Scalar(255, 0, 0), 1);
+            circle(frame, c, 3, Scalar(255, 220, 0), -1);
+        }
+    }
+}
+
+
+
+
+
+
+fire_control.cpp
+
+#include "fire_control.hpp"
+
+FireController::FireController()
+{
+    manual_on_ = false;
+    shooting_ = false;
+    lost_count_ = 0;
+    lost_threshold_ = 30;  //  约0.5秒（如果60FPS）
+}
+
+// 手动开始
+void FireController::start()
+{
+    manual_on_ = true;
+}
+
+// 手动停止
+void FireController::stop()
+{
+    manual_on_ = false;
+    shooting_ = false;
+}
+
+// 每帧更新
+void FireController::update(bool has_target)
+{
+    if (!manual_on_) {
+        shooting_ = false;
+        return;
+    }
+
+    if (has_target) {
+        // 有目标 → 清零丢失计数
+        lost_count_ = 0;
+        shooting_ = true;
+    } else {
+        // 没目标 → 累加
+        lost_count_++;
+
+        if (lost_count_ > lost_threshold_) {
+            shooting_ = false;  // 自动停止
+        }
+    }
+}
+
+// 获取是否发射
+bool FireController::shouldShoot() const
+{
+    return shooting_;
+}
+
+
+sk.cpp
+
+#include "sk.hpp"
+#include <cstring>
+
+// 构造 / 析构
+
+SerialPort::SerialPort() : fd(-1) {}
+
+SerialPort::~SerialPort()
+{
+    closePort();
+}
+
+// 打开串口
+
+bool SerialPort::openPort(const std::string &port_name, int baudrate)
+{
+    fd = open(port_name.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
+
+    if (fd == -1)
+    {
+        std::cerr << "串口打开失败" << std::endl;
+        return false;
+    }
+
+    fcntl(fd, F_SETFL, 0); // 阻塞模式
+
+    return setOpt(baudrate);
+}
+
+// 配置串口
+
+bool SerialPort::setOpt(int baudrate)
+{
+    struct termios options;
+    tcgetattr(fd, &options);
+
+    // 设置波特率
+    speed_t speed;
+    switch (baudrate)
+    {
+    case 115200:
+        speed = B115200;
+        break;
+    case 9600:
+        speed = B9600;
+        break;
+    default:
+        speed = B115200;
+    }
+
+    cfsetispeed(&options, speed);
+    cfsetospeed(&options, speed);
+
+    options.c_cflag |= (CLOCAL | CREAD); // 本地连接 + 接收
+    options.c_cflag &= ~CSIZE;
+    options.c_cflag |= CS8;  // 8位数据位
+    options.c_cflag &= ~PARENB; // 无校验
+    options.c_cflag &= ~CSTOPB; // 1位停止位
+
+    tcsetattr(fd, TCSANOW, &options);
+
+    return true;
+}
+
+// 关闭串口
+
+void SerialPort::closePort()
+{
+    if (fd != -1)
+    {
+        close(fd);
+        fd = -1;
+    }
+}
+
+// 校验（简单异或）
+
+uint8_t SerialPort::calcChecksum(const std::vector<uint8_t> &data)
+{
+    uint8_t sum = 0;
+    for (auto d : data)
+        sum ^= d;
+    return sum;
+}
+
+// 发送数据
+
+bool SerialPort::sendData(const SendData &data)
+{
+    std::vector<uint8_t> buffer;//存储
+
+    buffer.push_back(0xAA); // 帧头
+
+    // 数据区（结构体转字节流，逐步塞进去）
+    uint8_t *p = (uint8_t *)&data;
+    for (size_t i = 0; i < sizeof(SendData); i++)
+    {
+        buffer.push_back(p[i]);
+    }
+
+    buffer.insert(buffer.begin() + 1, sizeof(SendData)); // 插入长度
+
+    // 校验
+    uint8_t checksum =calcChecksum(buffer);
+    buffer.push_back(checksum);
+
+    // 写入串口
+    int ret = write(fd, buffer.data(), buffer.size());
+
+    return ret == (int)buffer.size();
+}
+
+// 接收数据
+
+bool SerialPort::receiveData(RecvData &data)
+{
+    uint8_t header;
+
+    // 找帧头
+    while (true)
+    {
+        if (read(fd, &header, 1) <= 0)
+            return false;
+        if (header == 0xAA)
+            break;
+    }
+
+    uint8_t length;
+    if (read(fd, &length, 1) != 1)
+        return false;
+
+    if (length != sizeof(RecvData))
+    {
+        uint8_t dump;  // 找帧头
+    while (true)
+    {
+        if (read(fd, &header, 1) <= 0)
+            return false;
+        if (header == 0xAA)
+            break;
+    }
+        for (int i = 0; i < length + 1; i++)
+            read(fd, &dump, 1);
+        return false;
+    }
+    //读长度
+    std::vector<uint8_t> buffer(length);
+    read(fd, buffer.data(), length);
+    //读校验
+    uint8_t checksum_recv;
+    read(fd, &checksum_recv, 1);
+
+    // 校验
+    std::vector<uint8_t> check_data;
+    check_data.push_back(0xAA);
+    check_data.push_back(length);
+    check_data.insert(check_data.end(), buffer.begin(), buffer.end());
+
+    if (calcChecksum(check_data) != checksum_recv)
+    {
+        std::cerr << "校验失败" << std::endl;
+        return false;
+    }
+
+    // 拷贝到结构体
+    memcpy(&data, buffer.data(), sizeof(RecvData));
+
+    return true;
+}
+
+
+
+
+mvs_camera.cpp
+
+#include "mvs_camera.hpp"
+#include <string.h>
+#include <stdio.h>
+#include <opencv2/opencv.hpp>
+
+// 构造函数：初始化所有变量
+MvsCamera::MvsCamera() {
+    m_handle = nullptr;
+    m_is_opened = false;
+    m_is_grabbing = false;
+    m_pBuf = nullptr;
+    m_nBufSize = 0;
+}
+
+// 析构函数：自动释放资源
+MvsCamera::~MvsCamera() {
+    close();
+}
+
+// 打开相机 + 参数配置
+bool MvsCamera::open(int width, int height, double exposure, double gain) {
+    int nRet = MV_OK;
+    MV_CC_DEVICE_INFO_LIST stDeviceList;
+    memset(&stDeviceList, 0, sizeof(MV_CC_DEVICE_INFO_LIST));
+
+    // 1. 枚举设备
+    nRet = MV_CC_EnumDevices(MV_USB_DEVICE, &stDeviceList);
+    if (MV_OK != nRet || stDeviceList.nDeviceNum == 0) {
+        printf("[MVS] 未找到相机！\n");
+        return false;
+    }
+    printf("[MVS] 找到 %d 台相机，使用第0台\n", stDeviceList.nDeviceNum);
+
+    // 2. 创建句柄
+    nRet = MV_CC_CreateHandle(&m_handle, stDeviceList.pDeviceInfo[0]);
+    if (MV_OK != nRet) {
+        printf("[MVS] 创建句柄失败！\n");
+        return false;
+    }
+
+    // 3. 打开设备
+    nRet = MV_CC_OpenDevice(m_handle);
+    if (MV_OK != nRet) {
+        printf("[MVS] 打开相机失败！\n");
+        MV_CC_DestroyHandle(m_handle);
+        m_handle = nullptr;
+        return false;
+    }
+    m_is_opened = true;
+
+    // 4. 设置像素格式 RGB8
+    MV_CC_SetEnumValue(m_handle, "PixelFormat", PixelType_Gvsp_RGB8_Packed);
+
+    // 5. 设置分辨率
+    MV_CC_SetIntValue(m_handle, "Width", width);
+    MV_CC_SetIntValue(m_handle, "Height", height);
+
+    // 6. 设置曝光手动 + 曝光值
+    MV_CC_SetEnumValue(m_handle, "ExposureAuto", 0);
+    MV_CC_SetFloatValue(m_handle, "ExposureTime", exposure);
+
+    // 7. 设置增益手动 + 增益值
+    MV_CC_SetEnumValue(m_handle, "GainAuto", 0);
+    MV_CC_SetFloatValue(m_handle, "Gain", gain);
+
+    // 8. 分配图像缓存
+    m_nBufSize = width * height * 3;
+    m_pBuf = new unsigned char[m_nBufSize];
+    memset(m_pBuf, 0, m_nBufSize);
+
+    // 9. 开始取流
+    nRet = MV_CC_StartGrabbing(m_handle);
+    if (MV_OK != nRet) {
+        printf("[MVS] 取流启动失败！\n");
+        close();
+        return false;
+    }
+
+    m_is_grabbing = true;
+    printf("[MVS] 相机开启成功：%dx%d 曝光%.1f 增益%.2f\n",
+           width, height, exposure, gain);
+    return true;
+}
+
+// ======================= 【修复核心：安全取流】 =======================
+bool MvsCamera::getFrame(cv::Mat& frame) {
+    if (!m_is_grabbing || !m_handle) return false;
+
+    MV_FRAME_OUT stOutFrame = {0};
+    int nRet = MV_CC_GetImageBuffer(m_handle, &stOutFrame, 100);
+
+    // 取流失败直接返回
+    if (MV_OK != nRet) {
+        return false;
+    }
+
+    // 空图像直接释放
+    if (stOutFrame.pBufAddr == nullptr || stOutFrame.stFrameInfo.nWidth == 0) {
+        MV_CC_FreeImageBuffer(m_handle, &stOutFrame);
+        return false;
+    }
+
+    // ====================== 关键修复：深拷贝！不直接使用原始指针 ======================
+    int w = stOutFrame.stFrameInfo.nWidth;
+    int h = stOutFrame.stFrameInfo.nHeight;
+
+    // 创建空Mat → 把MVS数据拷贝进来 → 安全
+    cv::Mat rgb_mat(h, w, CV_8UC3);
+    memcpy(rgb_mat.data, stOutFrame.pBufAddr, w * h * 3);
+
+    // 转换为OpenCV标准BGR
+    cv::cvtColor(rgb_mat, frame, cv::COLOR_RGB2BGR);
+
+    // 立刻释放MVS缓存（必须！）
+    MV_CC_FreeImageBuffer(m_handle, &stOutFrame);
+
+    return true;
+}
+
+// 关闭相机，释放所有资源
+void MvsCamera::close() {
+    if (m_is_grabbing) {
+        MV_CC_StopGrabbing(m_handle);
+        m_is_grabbing = false;
+    }
+    if (m_is_opened) {
+        MV_CC_CloseDevice(m_handle);
+        m_is_opened = false;
+    }
+    if (m_handle != nullptr) {
+        MV_CC_DestroyHandle(m_handle);
+        m_handle = nullptr;
+    }
+    if (m_pBuf != nullptr) {
+        delete[] m_pBuf;
+        m_pBuf = nullptr;
+    }
+}
+
+
+
+
+
+
+
+utils.cpp
+
+#include "utils.hpp"
+#include <cstdio>
+#include <cstdarg>
+void logInfo(const char* format, ...) {
+    va_list args; va_start(args, format);
+    printf("[INFO] "); vprintf(format, args); printf("\n");
+    va_end(args);
+}
+void logError(const char* format, ...) {
+    va_list args; va_start(args, format);
+    printf("[ERROR] "); vprintf(format, args); printf("\n");
+    va_end(args);
+}
+
+
+main.cpp
+
+#include "mvs_camera.hpp"      // 【新增】包含 MVS 头文件
+#include "angle_solver.hpp"
+#include "armor_detector.hpp"
+#include "sk.hpp"
+#include "utils.hpp"
+#include "fire_control.hpp"
+// #include "serial_port.hpp"   // 【注释】你说无串口，先注释掉
+#include <opencv2/opencv.hpp>
+#include <iostream>
+#include <cmath>
+
+using namespace cv;
+using namespace std;
+
+int main() {
+    cout << "Program start OK" << endl;
+    // ================= 初始化模块 =================
+    
+    // 1. 初始化角度解算器 (内参已在内部更新为 1280x1080)
+    AngleSolver solver;
+    
+    // 2. 初始化装甲板检测器
+    ArmorDetector detector(1289.454023712417, 1298.230016614881, 
+                           547.0408728945783, 532.763597872516);
+
+     // ================= 串口初始化 =================
+    SerialPort sp;
+    if (!sp.openPort("/dev/ttyUSB0", 115200)) {
+        logError("串口打开失败");
+        return -1;
+    }
+
+    // 发射控制器
+    FireController fire_ctrl;
+
+    RecvData recv;
+    SendData send;
+
+    float Kp = 0.5;   // 后面要调
+
+    // 4. 【新增】初始化 MVS 相机
+    MvsCamera cam;
+    // 打开相机并传入参数 (宽1280, 高1080, 曝光5000, 增益12.0983)
+    if (!cam.open(1280, 1080, 5000.0, 12.0983)) {
+        logError("MVS 相机打开失败");
+        return -1;
+    }
+
+    Mat frame, undistorted_frame;
+    int recv_cnt = 0;
+    int send_cnt = 0;
+    // ================= 主循环 =================
+    while (true) {
+        // 【改造点】使用 MVS 获取一帧
+        // 原来的代码: cap >> frame;
+        if (!cam.getFrame(frame)||frame.empty()) {
+            // 如果获取失败，跳过本次循环 (可能是丢帧)
+            logError("图像获取失败");
+            continue; 
+        }
+         // ========= 串口接收 =========
+        if (sp.receiveData(recv)) {
+
+        if (recv_cnt++ % 20 == 0) {
+                cout << "[Recv OK] pitch=" << recv.current_pitch
+                     << " yaw=" << recv.current_yaw << endl;
+            }
+        }
+
+        // 1. 去畸变 (使用新的 1280x1080 内参)
+        solver.undistort(frame, undistorted_frame);
+
+        // 2. 检测装甲板
+        Armor armor = detector.detect(undistorted_frame);
+
+        float target_yaw = 0;
+        float target_pitch = 0;
+        bool has_target = false;
+
+        // 3. 如果检测到，计算角度
+        if (armor.valid) {
+            //float yaw, pitch;
+            solver.calculateAngle(armor.kf_center, target_yaw, target_pitch);
+            has_target = true;
+            logInfo("Y=%.2f P=%.2f", target_yaw, target_pitch); 
+        } else {
+            //防止Kalman漂移
+            detector.resetTracker();
+        
+
+            // 串口发送 (已禁用)
+            // serial.sendAngle(yaw, pitch);
+        }
+
+        // =========键盘控制发射 =========q/e
+        int key = waitKey(1);
+
+        if (key == 'q') {
+            fire_ctrl.start();
+            cout << "[Fire] START" << endl;
+        }
+        if (key == 'e') {
+            fire_ctrl.stop();
+            cout << "[Fire] STOP" << endl;
+        }else if (key == 27) { // ESC
+            break;
+        }
+        //========更新发射逻辑 =========
+        fire_ctrl.update(has_target);
+
+        // ================= 云台控制=================
+          if (has_target) {
+
+            float pitch_error = target_pitch - recv.current_pitch;
+            float yaw_error   = target_yaw   - recv.current_yaw;
+
+            float pitch_out = Kp * pitch_error;
+            float yaw_out   = Kp * yaw_error;
+
+            // 限幅
+            pitch_out = std::clamp(pitch_out, -5.0f, 5.0f);
+            yaw_out   = std::clamp(yaw_out,   -5.0f, 5.0f);
+
+            // 死区（防抖）
+            if (fabs(pitch_error) < 0.5) pitch_out = 0;
+            if (fabs(yaw_error) < 0.5) yaw_out = 0;
+            
+             // 舵机1、2 控 pitch（平均分）
+            send.servo1_pitch = current_pitch + pitch_out * 0.5;
+            send.servo2_pitch = current_pitch + pitch_out * 0.5;
+
+            // 舵机3 控 yaw
+            send.servo3_yaw = current_yaw + yaw_out;
+       } else {
+            // 没目标 → 保持当前角度
+            send.servo1_pitch = recv.current_pitch;
+            send.servo2_pitch = recv.current_pitch;
+            send.servo3_yaw   = recv.current_yaw;
+            }
+
+            // =========发射控制 =========
+            send.shoot = fire_ctrl.shouldShoot() ? 1 : 0;
+            // =========串口发送 =========
+            if (sp.sendData(send)) {
+
+            if (send_cnt % 20 == 0) {
+                    logInfo("Send P1=%.2f P2=%.2f Y=%.2f Shoot=%d",
+                            send.servo1_pitch,
+                            send.servo2_pitch,
+                            send.servo3_yaw,
+                            send.shoot);
+                }
+            } else {
+                cout << "[Send FAIL]" << endl;
+            }
+        
+
+        // 显示图像
+        imshow("Infantry Vision", undistorted_frame);
+        
+        // 按 ESC 键退出
+        if (waitKey(1) == 27) break;
+    }
+
+    // 资源清理 (MvsCamera 的析构函数会自动处理，这里显式调用也可以)
+    // cam.close();
+    
+    destroyAllWindows();
+    return 0;
+}
+
+
+
+
+为我的程序加入 yaml文件

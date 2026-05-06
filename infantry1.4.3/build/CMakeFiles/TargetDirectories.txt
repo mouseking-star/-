@@ -1,0 +1,3 @@
+/home/watercat4/Desktop/open3/infantry1.4.3/build/CMakeFiles/vision.dir
+/home/watercat4/Desktop/open3/infantry1.4.3/build/CMakeFiles/edit_cache.dir
+/home/watercat4/Desktop/open3/infantry1.4.3/build/CMakeFiles/rebuild_cache.dir

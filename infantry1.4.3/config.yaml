@@ -1,0 +1,83 @@
+%YAML:1.0
+---
+camera:
+  width: 1280
+  height: 1080
+  exposure: 6000.0
+  gain: 12.0983
+
+camera_matrix:
+  fx: 1058.735875667317
+  fy: 1037.083179357344
+  cx: 234.1907275930093
+  cy: 479.8810954222086
+
+dist_coeffs:
+  k1: 0.05508562566946194
+  k2: -0.3425449040151108
+  p1: -0.004861508821155764
+  p2: -0.03551505024402053
+  k3: -0.06065297542177592
+
+detector:
+  use_otsu: 1
+  binary_thresh: 127
+  kernel_w: 3
+  kernel_h: 3
+  open_iter: 2
+  close_iter: 2
+  min_area: 80
+  max_area: 2000
+  min_ratio: 2.0
+  max_ratio: 10.0
+  max_y_diff: 50
+  max_len_ratio: 2.0
+  max_angle_diff: 30
+
+kalman:
+  dt: 1.0
+  process_noise: 0.01
+  process_noise_vel: 0.05
+  measure_noise: 1.0
+
+control:
+  Kp: 0.5
+  max_out: 5.0
+  dead_zone: 0.5
+
+fire:
+  lost_threshold: 30
+
+pnp:
+  armor_width: 0.135
+  armor_height: 0.125
+
+  yaw_offset: 0.0
+  pitch_offset: 1.5 
+
+serial:
+  port: "/dev/ttyUSB0"
+  baudrate: 115200
+
+system:
+  fps_limit: 120
+  debug_mode: 1
+  show_image: 1
+
+plotter:
+  enable: 0
+  ip: "127.0.0.1"
+  port: 9870
+  send_interval_ms: 5
+
+ekf:
+  enable: 1
+  state_dim: 4
+  measure_dim: 2
+  log_state: 1
+  process_noise_scale: 1.0
+  measure_noise_scale: 1.0
+
+time:
+  use_timestamp: 1
+  timestamp_unit: ms
